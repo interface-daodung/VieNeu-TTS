@@ -18,9 +18,10 @@ import wave
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query, Security, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.security import APIKeyHeader, APIKeyQuery, HTTPAuthorizationCredentials, HTTPBearer
 import numpy as np
 from pydantic import BaseModel, Field
 import uvicorn
@@ -52,8 +53,14 @@ Hệ thống API sinh giọng nói tiếng Việt thời gian thực (Real-time 
 * **Dùng `GET /voices`**: Lấy danh sách toàn bộ các giọng đọc mẫu (preset voices) và thông tin giới tính, vùng miền.
 * **Chế độ Loa Camera (`camera_mode=true`)**: Tự động hạ mẫu chuẩn 3:1 từ 48kHz về 16kHz trực tiếp theo từng chunk stream để phát thẳng ra loa Camera IoT (Imou/Dahua), giảm 66% băng thông.
 
-#### 3. Cơ chế Single-User Stream
-* Để đảm bảo tốc độ phản hồi tối ưu trên CPU, server áp dụng cơ chế **Single-user lock**: nếu một request mới được gửi đến trong lúc request trước đó chưa đọc xong, stream cũ sẽ **tự động ngắt ngay lập tức** để nhường CPU phục vụ request mới nhất.
+#### 3. Cơ chế Hỗ trợ Nhiều Client Đồng thời (Multi-client) & Bảo mật Token
+* **Hỗ trợ đa luồng độc lập**: Server phục vụ nhiều luồng gọi TTS cùng lúc, xử lý song song và an toàn bộ nhớ (Thread-safe). Không tự hủy hay ngắt luồng đang phát khi có request mới đến.
+* **Xác thực Token (Bảo mật)**:
+  Nếu server có cấu hình token (`TTS_TOKEN` trong `.env`), client có thể gửi token qua bất kỳ cách nào sau đây:
+  - Header: `Authorization: Bearer <token>`
+  - Header: `X-API-Key: <token>`
+  - Query parameter: `?token=<token>` (thích hợp cho thẻ `<audio>` / trình duyệt)
+  - JSON Body (cho POST): `{"token": "<token>", ...}`
 
 ---
 
@@ -64,13 +71,14 @@ Hệ thống API sinh giọng nói tiếng Việt thời gian thực (Real-time 
 import httpx
 
 url = "http://localhost:18001/stream"
+headers = {"Authorization": "Bearer <YOUR_TTS_TOKEN>"}
 payload = {
     "text": "Xin chào bạn, tôi là trợ lý AI VieNeu TTS.",
     "voice_id": "Minh Quân",
     "camera_mode": False
 }
 
-with httpx.stream("POST", url, json=payload, timeout=60.0) as response:
+with httpx.stream("POST", url, json=payload, headers=headers, timeout=60.0) as response:
     response.raise_for_status()
     with open("output.wav", "wb") as f:
         for chunk in response.iter_bytes():
@@ -79,14 +87,16 @@ with httpx.stream("POST", url, json=payload, timeout=60.0) as response:
 
 #### **cURL (CLI)**:
 ```bash
-# Chuẩn 48kHz chất lượng cao
+# Chuẩn 48kHz chất lượng cao kèm Bearer Token
 curl -X POST "http://localhost:18001/stream" \\
+     -H "Authorization: Bearer <YOUR_TTS_TOKEN>" \\
      -H "Content-Type: application/json" \\
      -d '{"text": "Xin chào Việt Nam", "voice_id": "Minh Quân"}' \\
      --output speech.wav
 
 # Chuẩn 16kHz cho Loa Camera
 curl -X POST "http://localhost:18001/stream" \\
+     -H "Authorization: Bearer <YOUR_TTS_TOKEN>" \\
      -H "Content-Type: application/json" \\
      -d '{"text": "Xin chào bạn.", "voice_id": "Minh Quân", "camera_mode": true}' \\
      --output cam16k.wav
@@ -96,7 +106,7 @@ curl -X POST "http://localhost:18001/stream" \\
 app = FastAPI(
     title="VieNeu-TTS v3 Turbo API",
     description=API_DESCRIPTION,
-    version="3.7.0",
+    version="3.8.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -109,27 +119,53 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+security_bearer = HTTPBearer(auto_error=False, description="Bearer Token xác thực API")
+security_header = APIKeyHeader(name="X-API-Key", auto_error=False, description="X-API-Key xác thực API")
+security_query = APIKeyQuery(name="token", auto_error=False, description="Token qua query parameter")
+
 vieneu = None
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT_DIR / "model"
 
-_stream_lock = threading.Lock()
-_stream_counter = itertools.count(1)
-_current_stream_id = 0
+# Multi-client request tracking
+_req_counter = itertools.count(1)
+_active_streams = 0
+_stats_lock = threading.Lock()
 
 
-def _claim_stream() -> int:
-    global _current_stream_id
-    with _stream_lock:
-        my_id = next(_stream_counter)
-        _current_stream_id = my_id
-        return my_id
+def get_valid_tokens() -> set[str]:
+    raw = os.environ.get("TTS_TOKEN") or os.environ.get("AUTH_TOKEN") or ""
+    return {t.strip() for t in raw.split(",") if t.strip()}
 
 
-def _is_current(my_id: int) -> bool:
-    with _stream_lock:
-        return my_id == _current_stream_id
+def verify_token(
+    bearer: Optional[HTTPAuthorizationCredentials] = None,
+    header_key: Optional[str] = None,
+    query_token: Optional[str] = None,
+    body_token: Optional[str] = None,
+) -> bool:
+    valid_tokens = get_valid_tokens()
+    if not valid_tokens:
+        return True
+
+    candidate = None
+    if bearer and bearer.credentials:
+        candidate = bearer.credentials.strip()
+    elif header_key:
+        candidate = header_key.strip()
+    elif query_token:
+        candidate = query_token.strip()
+    elif body_token:
+        candidate = body_token.strip()
+
+    if not candidate or candidate not in valid_tokens:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Token không hợp lệ hoặc thiếu Token xác thực.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return True
 
 
 def _local_dir(env_name: str, *sub: str) -> Optional[str]:
@@ -202,49 +238,61 @@ def _create_audio_stream(
     if not voice_id or voice_id == "string" or voice_id not in presets:
         voice_id = default_voice
 
-    my_id = _claim_stream()
+    req_id = next(_req_counter)
     target_sr = SAMPLE_RATE_CAMERA if (camera_mode or sample_rate == 16_000) else SAMPLE_RATE_DEFAULT
 
     def gen():
-        if not _is_current(my_id):
-            return
-        h = io.BytesIO()
-        with wave.open(h, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(target_sr)
-            w.setnframes(1_000_000_000)
-        yield h.getvalue()
+        global _active_streams
+        with _stats_lock:
+            _active_streams += 1
+            current_active = _active_streams
+        print(f"[Stream #{req_id}] Bắt đầu TTS ('{text[:30]}...'). Đang xử lý: {current_active} luồng đồng thời")
 
-        t0 = time.perf_counter()
-        first_at = None
-        n_chunks = 0
-        emitted = 0
-        for chunk in vieneu.infer_stream(text, voice=voice_id or None):
-            if not _is_current(my_id):
-                print("superseded by newer request, stopping stream")
-                break
-            if chunk is None or len(chunk) == 0:
-                continue
+        try:
+            h = io.BytesIO()
+            with wave.open(h, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(target_sr)
+                w.setnframes(1_000_000_000)
+            yield h.getvalue()
 
-            # Hạ mẫu trực tiếp từ 48kHz về 16kHz cho Camera
-            if target_sr == SAMPLE_RATE_CAMERA:
-                chunk = _resample_48k_to_16k(chunk)
+            t0 = time.perf_counter()
+            first_at = None
+            n_chunks = 0
+            emitted = 0
+            for chunk in vieneu.infer_stream(text, voice=voice_id or None):
+                if chunk is None or len(chunk) == 0:
+                    continue
 
-            if first_at is None:
-                first_at = time.perf_counter() - t0
-                print(f"TTFA: {first_at*1000:.0f} ms (Target SR: {target_sr} Hz)")
+                # Hạ mẫu trực tiếp từ 48kHz về 16kHz cho Camera
+                if target_sr == SAMPLE_RATE_CAMERA:
+                    chunk = _resample_48k_to_16k(chunk)
 
-            n_chunks += 1
-            emitted += len(chunk)
-            yield _pcm16(chunk)
+                if first_at is None:
+                    first_at = time.perf_counter() - t0
+                    print(f"[Stream #{req_id}] TTFA: {first_at*1000:.0f} ms (Target SR: {target_sr} Hz)")
 
-        if first_at is not None:
-            gen_time = time.perf_counter() - t0
-            audio_s = emitted / target_sr
-            rtf = gen_time / audio_s if audio_s else 0
-            print(f"{n_chunks} chunks | audio {audio_s:.2f}s | gen {gen_time:.2f}s "
-                  f"| SR {target_sr}Hz | RTF {rtf:.3f}" if rtf else "")
+                n_chunks += 1
+                emitted += len(chunk)
+                yield _pcm16(chunk)
+
+            if first_at is not None:
+                gen_time = time.perf_counter() - t0
+                audio_s = emitted / target_sr
+                rtf = gen_time / audio_s if audio_s else 0
+                print(f"[Stream #{req_id}] {n_chunks} chunks | audio {audio_s:.2f}s | gen {gen_time:.2f}s "
+                      f"| SR {target_sr}Hz | RTF {rtf:.3f}" if rtf else "")
+        except GeneratorExit:
+            print(f"[Stream #{req_id}] Client đã ngắt kết nối.")
+        except Exception as e:
+            print(f"[Stream #{req_id}] Lỗi stream: {e}")
+            raise
+        finally:
+            with _stats_lock:
+                _active_streams -= 1
+                remaining = _active_streams
+            print(f"[Stream #{req_id}] Kết thúc stream. Còn lại: {remaining} luồng đang chạy")
 
     return StreamingResponse(
         gen(),
@@ -282,6 +330,12 @@ class StreamReq(BaseModel):
         title="Chế độ Loa Camera 16kHz",
         description="Cờ bật chuẩn 16,000 Hz 16-bit Mono cho Loa Camera Imou/Dahua hoặc thiết bị IoT. Khi bật True, luồng âm thanh tự động hạ mẫu về 16kHz trực tiếp theo từng chunk stream.",
         examples=[False, True]
+    )
+    token: Optional[str] = Field(
+        default=None,
+        title="API Token",
+        description="Token bảo mật API nếu server yêu cầu xác thực (có thể truyền tại đây hoặc qua Header Authorization Bearer, X-API-Key, Query ?token=).",
+        examples=["<YOUR_TTS_TOKEN>"]
     )
 
 
@@ -418,7 +472,13 @@ async function playStreamTTS(text, voice = "Minh Quân") {
         }
     }
 )
-async def stream_post(req: StreamReq):
+async def stream_post(
+    req: StreamReq,
+    bearer: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+    header_key: Optional[str] = Security(security_header),
+    query_token: Optional[str] = Security(security_query),
+):
+    verify_token(bearer=bearer, header_key=header_key, query_token=query_token, body_token=req.token)
     return _create_audio_stream(
         text=req.text,
         voice_id=req.voice_id,
@@ -432,7 +492,7 @@ async def stream_post(req: StreamReq):
     summary="Stream Audio TTS qua Query Parameters (Trình duyệt / Test nhanh)",
     description="""
 Tương tự như `POST /stream` nhưng nhận dữ liệu qua Query Parameters trên URL.
-Phù hợp khi nhúng trực tiếp vào thẻ HTML5 `<audio src="http://.../stream?text=..."/>` hoặc thử nhanh trên trình duyệt.
+Phù hợp khi nhúng trực tiếp vào thẻ HTML5 `<audio src="http://.../stream?text=...&token=..."/>` hoặc thử nhanh trên trình duyệt.
     """,
     response_description="Luồng dữ liệu âm thanh nhị phân WAV 16-bit PCM Mono",
     responses={
@@ -466,7 +526,15 @@ async def stream_get(
         title="Chế độ Camera 16kHz",
         description="Cờ chuyên dụng cho Camera Imou/Dahua. Khi bật True, tự động xuất chuẩn 16,000 Hz 16-bit Mono."
     ),
+    token: Optional[str] = Query(
+        default=None,
+        title="API Token",
+        description="Token xác thực API bảo mật nếu server yêu cầu."
+    ),
+    bearer: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+    header_key: Optional[str] = Security(security_header),
 ):
+    verify_token(bearer=bearer, header_key=header_key, query_token=token)
     return _create_audio_stream(
         text=text,
         voice_id=voice_id,
