@@ -44,7 +44,7 @@ requires-python = ">=3.10"
 # lmdeploy, soxr, kaldi-native-fbank, PyYAML, soundfile.
 dependencies = [
     "sea-g2p>=0.9.1", # phonemizer (Rust, torch-free)
-    "onnxruntime>=1.20.0", # chay backbone v3 Turbo + MOSS codec tren CPU
+    "onnxruntime==1.20.1", # chay backbone v3 Turbo + MOSS codec tren CPU
     "numpy",
     "tokenizers>=0.20", # phoneme tokenizer
     "huggingface_hub", # tai model lan dau neu thieu model/ local

@@ -22,3 +22,8 @@ merged_models_cache/
 
 # Bundled local model (large binaries, fetched once from HF)
 model/
+
+# Logs & temp test outputs
+*.log
+*.wav
+

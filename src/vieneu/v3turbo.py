@@ -110,6 +110,12 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         if isinstance(voice, str):
             preset = self._preset_voices.get(voice)
             if preset is None:
+                try:
+                    fixed_voice = voice.encode("latin1").decode("utf-8")
+                    preset = self._preset_voices.get(fixed_voice)
+                except Exception:
+                    pass
+            if preset is None:
                 raise ValueError(f"Voice '{voice}' not found. Available: {list(self._preset_voices)}")
         elif isinstance(voice, dict):
             preset = voice
